@@ -4,13 +4,14 @@
 const $ = (s) => document.querySelector(s);
 const API = ""; // same origin — endpoints stay internal, never shown in UI
 
-/* on 401 the session cookie is stale (e.g. service restarted) — hit "/" once to
-   re-mint it, then retry the request; callers never see the auth hiccup */
+/* An expired/invalid browser session can only be renewed by explicitly
+   entering the API key on the login page. */
 async function apiFetch(url, opts) {
-  let r = await fetch(url, opts);
+  const r = await fetch(url, opts);
   if (r.status === 401) {
-    await fetch(`${API}/`).catch(() => {});
-    r = await fetch(url, opts);
+    const next = encodeURIComponent(`${location.pathname}${location.search}`);
+    location.assign(`/login?next=${next}`);
+    throw new Error("登录状态已失效，请重新输入 API Key");
   }
   return r;
 }
@@ -171,7 +172,7 @@ function cleanErr(m) {
   if (/could not be started|try again|retryable|overload|unavailable|busy/i.test(s))
     return "引擎繁忙，本次拍摄失败了——请再点一次「开拍」";
   if (/expired/i.test(s)) return "任务已过期，请重新生成";
-  if (/invalid gateway api key/i.test(s)) return "会话失效，请刷新页面";
+  if (/invalid or missing api key|invalid gateway api key/i.test(s)) return "登录状态已失效，请重新输入 API Key";
   if (/only 9:16/i.test(s)) return "当前通道只支持 9:16 竖屏";
   return s.length > 90 ? s.slice(0, 90) + "…" : s;
 }

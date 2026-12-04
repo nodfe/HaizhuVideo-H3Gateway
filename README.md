@@ -46,8 +46,16 @@ OpenAI 风格 API。基于对页面 JS bundle 的逆向 + 实测。
 
 ```bash
 pip install -r requirements.txt
+export GATEWAY_API_KEY='替换为足够长的随机密钥'
 python gateway.py            # 默认 127.0.0.1:8787
 ```
+
+未设置 `GATEWAY_API_KEY` 时程序会拒绝启动。仅在明确需要无鉴权的本地开发时，可设置
+`GATEWAY_ALLOW_OPEN_ACCESS=true`；公网部署不要开启。平台（如 Altare）注入的环境变量
+优先于 `.env`，无需把密钥写入仓库。
+
+Altare 当前的 `uvicorn main:app --host 0.0.0.0 --port $PORT` 启动命令可直接使用；
+`main.py` 是指向 `gateway:app` 的 ASGI 兼容入口。
 
 ### Linux 部署
 
@@ -64,15 +72,18 @@ journalctl -u h3-gateway -f  # 看日志
 ```
 
 对外暴露时：网关监听保持 `127.0.0.1`，前面套 nginx/Caddy 反代 + TLS，并设置
-`GATEWAY_API_KEY`（所有 `/v1/*` 需 `Authorization: Bearer <key>`）。出站需能访问
-`siftq.com`，国内机器通常要配 `PROXY_LIST`。
+`GATEWAY_API_KEY`。除 `/health` 和 `/login` 外，所有页面、静态资源、任务、视频与
+`/v1/*` 接口均需鉴权。程序调用使用 `Authorization: Bearer <key>` 或
+`X-API-Key: <key>`；浏览器首次访问会跳转 `/login`，登录后使用 HttpOnly 会话 Cookie。
+出站需能访问 `siftq.com`，国内机器通常要配 `PROXY_LIST`。
 
 环境变量：
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `GATEWAY_HOST` / `GATEWAY_PORT` | `127.0.0.1` / `8787` | 监听地址 |
-| `GATEWAY_API_KEY` | 空 | 设置后所有 `/v1/*` 需要 `Authorization: Bearer <key>` |
+| `GATEWAY_API_KEY` | 无（必填） | 保护整站与全部接口；支持 Bearer、`X-API-Key` 和浏览器登录 |
+| `GATEWAY_ALLOW_OPEN_ACCESS` | `false` | 仅本地开发可设 `true` 关闭鉴权，公网不要开启 |
 | `GATEWAY_MAX_CONCURRENT` | `4` | 上游并发上限 5，留 1 余量 |
 | `GATEWAY_SUBMIT_TIMEOUT` | `900` | 提交重试总时限（秒）；配额按伪造 IP 计且身份无限铸造，429 即换新身份直到成功，超时兜底 |
 | `PROXY_LIST` | 空 | 逗号分隔的 http/socks5 代理；设置后走真实代理 IP，不再伪造 XFF |
@@ -87,18 +98,25 @@ journalctl -u h3-gateway -f  # 看日志
 ### Sora 风格视频接口
 
 ```bash
+export GATEWAY_API_KEY='你的密钥'
+
 # JSON（image_url 或 base64 data URL）
 curl -X POST http://127.0.0.1:8787/v1/videos \
+  -H "Authorization: Bearer $GATEWAY_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"model":"minimax-h3","image_url":"https://example.com/ref.jpg","seconds":"6","size":"9:16"}'
 # => 202 {"id":"video_...","status":"queued",...}
 
-# 或 multipart 直传文件
-curl -X POST http://127.0.0.1:8787/v1/videos -F "image=@ref.jpg" -F "seconds=10"
+# 或 multipart 直传文件（也可用 -H "X-API-Key: $GATEWAY_API_KEY"）
+curl -X POST http://127.0.0.1:8787/v1/videos \
+  -H "X-API-Key: $GATEWAY_API_KEY" \
+  -F "image=@ref.jpg" -F "seconds=10"
 
 # 轮询 / 下载
-curl http://127.0.0.1:8787/v1/videos/video_xxx
-curl -O http://127.0.0.1:8787/v1/videos/video_xxx/content
+curl -H "Authorization: Bearer $GATEWAY_API_KEY" \
+  http://127.0.0.1:8787/v1/videos/video_xxx
+curl -OJ -H "Authorization: Bearer $GATEWAY_API_KEY" \
+  http://127.0.0.1:8787/v1/videos/video_xxx/content
 ```
 
 `size` **仅支持 `9:16`**（上游 showcase 通道硬限制），其他值返回 400。

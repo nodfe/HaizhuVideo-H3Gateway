@@ -22,11 +22,12 @@ import asyncio
 import base64
 import binascii
 import hashlib
+import hmac
+import html
 import json
 import os
 import random
 import re
-import secrets
 import sqlite3
 import time
 import uuid
@@ -34,12 +35,19 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote, urlsplit
 
 import httpx
 import uvicorn
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, UploadFile
+from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 
 # --------------------------------------------------------------------------
@@ -87,6 +95,15 @@ VIDEOS_DIR = Path(os.environ.get("GATEWAY_VIDEOS_DIR") or (Path(__file__).parent
 UPLOADS_DIR = Path(os.environ.get("GATEWAY_UPLOADS_DIR") or (Path(__file__).parent / "uploads"))
 MAX_TASK_RESUBMITS = int(os.environ.get("GATEWAY_TASK_RESUBMITS", "8"))
 GATEWAY_API_KEY = os.environ.get("GATEWAY_API_KEY", "").strip()
+GATEWAY_ALLOW_OPEN_ACCESS = os.environ.get(
+    "GATEWAY_ALLOW_OPEN_ACCESS", ""
+).strip().lower() in {"1", "true", "yes", "on"}
+if not GATEWAY_API_KEY and not GATEWAY_ALLOW_OPEN_ACCESS:
+    raise RuntimeError(
+        "GATEWAY_API_KEY is required. Set it in the environment or .env; "
+        "for intentional unauthenticated local development only, set "
+        "GATEWAY_ALLOW_OPEN_ACCESS=true."
+    )
 MAX_CONCURRENT = int(os.environ.get("GATEWAY_MAX_CONCURRENT", "4"))  # upstream hard cap is 5
 # Quota is keyed on the forged XFF IP (2 uses/day per IP) and identities are
 # minted freely, so "quota exhausted" just means "mint another identity".
@@ -562,25 +579,114 @@ def check_image(data: bytes) -> None:
         raise HTTPException(400, "image must be JPEG, PNG or WebP")
 
 
-# Browsers that load the bundled UI get this cookie; /v1/* accepts either the
-# Bearer key (programmatic access) or the session cookie (same-site web UI).
-SESSION_COOKIE = "h3_sess"
-# Derived from the API key so restarts don't invalidate cookies already held by
-# open browser tabs (a random token would 401 every session after each restart).
+# The browser UI exchanges the API key for an HttpOnly session cookie at the
+# explicit /login form. Merely opening the site never grants a session.
+SESSION_COOKIE = "h3_session"
+SESSION_MAX_AGE = 7 * 24 * 3600
 SESSION_TOKEN = (
-    "h3sess-" + hashlib.sha256(f"h3sess:{GATEWAY_API_KEY}".encode()).hexdigest()
-    if GATEWAY_API_KEY else secrets.token_urlsafe(24)
+    "h3sess-" + hmac.new(
+        GATEWAY_API_KEY.encode(), b"h3-web-session-v1", hashlib.sha256
+    ).hexdigest()
+    if GATEWAY_API_KEY else ""
 )
+PUBLIC_PATHS = frozenset({"/health", "/login"})
+LOGIN_PAGE = """<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>登录 · H3 片场</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+    background: #f6f1e5; color: #262019;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }
+  main { width: min(100%, 420px); padding: 34px; background: #fffdf6;
+    border: 2px solid #262019; border-radius: 18px 90px 18px 70px / 70px 18px 90px 18px;
+    box-shadow: 6px 6px 0 #262019; }
+  .stamp { display: inline-grid; place-items: center; width: 52px; height: 52px; margin-bottom: 18px;
+    background: #e0532f; color: #fffdf6; font-weight: 900; font-size: 20px;
+    border: 2px solid #262019; transform: rotate(-3deg); }
+  h1 { margin: 0 0 8px; font-size: 28px; }
+  p { margin: 0 0 24px; color: #5c5344; line-height: 1.6; font-size: 14px; }
+  label { display: block; margin-bottom: 8px; font-weight: 700; font-size: 14px; }
+  input { width: 100%; padding: 13px 14px; border: 2px solid #262019; border-radius: 8px;
+    background: #fff; color: #262019; font: inherit; }
+  input:focus { outline: 3px solid rgba(43, 74, 203, .22); outline-offset: 2px; }
+  button { width: 100%; margin-top: 18px; padding: 13px 18px; border: 2px solid #262019;
+    border-radius: 8px; background: #262019; color: #fffdf6; font: inherit; font-weight: 800;
+    cursor: pointer; }
+  button:hover { background: #e0532f; }
+  .error { margin: 0 0 18px; padding: 10px 12px; background: #ffe1d8; color: #8a2712;
+    border: 1px solid #b8442b; border-radius: 6px; }
+</style>
+</head>
+<body>
+<main>
+  <div class="stamp">H3</div>
+  <h1>进入 H3 片场</h1>
+  <p>请输入部署时设置的 API Key。程序调用可直接使用 Bearer Token 或 X-API-Key 请求头。</p>
+  __ERROR__
+  <form method="post" action="/login">
+    <input type="hidden" name="next" value="__NEXT_PATH__" />
+    <label for="api-key">API Key</label>
+    <input id="api-key" name="api_key" type="password" autocomplete="current-password"
+      spellcheck="false" autofocus required />
+    <button type="submit">登录</button>
+  </form>
+</main>
+</body>
+</html>"""
 
 
-async def require_key(request: Request, authorization: str = Header(default="")) -> None:
+def safe_next_path(value: Any) -> str:
+    target = str(value or "/")
+    parsed = urlsplit(target)
+    if (
+        not target.startswith("/")
+        or target.startswith("//")
+        or "\\" in target
+        or any(ord(char) < 32 for char in target)
+        or parsed.scheme
+        or parsed.netloc
+        or parsed.path == "/login"
+    ):
+        return "/"
+    return target
+
+
+def render_login(next_path: str, *, invalid: bool = False, status_code: int = 200) -> HTMLResponse:
+    error = '<div class="error">API Key 不正确，请重试。</div>' if invalid else ""
+    safe_path = html.escape(next_path, quote=True)
+    body = LOGIN_PAGE.replace("__ERROR__", error).replace("__NEXT_PATH__", safe_path)
+    return HTMLResponse(body, status_code=status_code, headers={"Cache-Control": "no-store"})
+
+
+def secrets_equal(left: str, right: str) -> bool:
+    """Constant-time comparison that also accepts non-ASCII client input."""
+    return hmac.compare_digest(left.encode("utf-8"), right.encode("utf-8"))
+
+
+def request_has_valid_key(request: Request) -> bool:
     if not GATEWAY_API_KEY:
-        return
-    if authorization == f"Bearer {GATEWAY_API_KEY}":
-        return
-    if request.cookies.get(SESSION_COOKIE) == SESSION_TOKEN:
-        return
-    raise HTTPException(401, "invalid gateway API key")
+        return True
+    authorization = request.headers.get("authorization", "")
+    scheme, _, credentials = authorization.partition(" ")
+    if scheme.lower() == "bearer" and secrets_equal(credentials.strip(), GATEWAY_API_KEY):
+        return True
+    x_api_key = request.headers.get("x-api-key", "")
+    return bool(x_api_key) and secrets_equal(x_api_key.strip(), GATEWAY_API_KEY)
+
+
+def request_has_session(request: Request) -> bool:
+    if not GATEWAY_API_KEY:
+        return True
+    session = request.cookies.get(SESSION_COOKIE, "")
+    return bool(session) and secrets_equal(session, SESSION_TOKEN)
+
+
+def request_is_authenticated(request: Request) -> bool:
+    return request_has_valid_key(request) or request_has_session(request)
 
 
 def task_to_video_obj(t: Task, base_url: str) -> dict[str, Any]:
@@ -627,15 +733,92 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def enforce_access_control(request: Request, call_next):
+    """Authenticate every page, asset and API route by default.
+
+    Public surface is intentionally limited to /health and the login form.
+    New routes are protected automatically; there is no per-route opt-in.
+    """
+    path = request.url.path
+    if path in PUBLIC_PATHS or request.method == "OPTIONS":
+        response = await call_next(request)
+    elif request_is_authenticated(request):
+        response = await call_next(request)
+    elif path.startswith("/v1"):
+        response = JSONResponse(
+            {
+                "error": {
+                    "message": "invalid or missing API key; use Authorization: Bearer <key> "
+                    "or X-API-Key",
+                    "type": "invalid_request_error",
+                    "code": "unauthorized",
+                }
+            },
+            status_code=401,
+            headers={
+                "WWW-Authenticate": 'Bearer realm="h3-gateway"',
+                "Cache-Control": "no-store",
+            },
+        )
+    else:
+        next_path = path
+        if request.url.query:
+            next_path = f"{path}?{request.url.query}"
+        response = RedirectResponse(
+            f"/login?next={quote(next_path, safe='')}", status_code=303
+        )
+
+    if path not in PUBLIC_PATHS:
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "same-origin"
+    return response
+
+
 WEB_DIR = Path(__file__).parent / "web"
 
 
 @app.get("/health")
 async def health() -> dict[str, str]:
+    # Liveness only: no task data, upstream quota or video URLs are exposed.
     return {"status": "ok"}
 
 
-@app.get("/v1/models", dependencies=[Depends(require_key)])
+@app.get("/login", include_in_schema=False)
+async def login_page(request: Request, next: str = "/") -> HTMLResponse:
+    target = safe_next_path(next)
+    if request_is_authenticated(request):
+        return RedirectResponse(target, status_code=303)
+    return render_login(target)
+
+
+@app.post("/login", include_in_schema=False)
+async def login_submit(request: Request):
+    form = await request.form()
+    target = safe_next_path(form.get("next"))
+    api_key = str(form.get("api_key") or "")
+    if not GATEWAY_API_KEY or not secrets_equal(api_key.strip(), GATEWAY_API_KEY):
+        return render_login(target, invalid=True, status_code=401)
+    response = RedirectResponse(target, status_code=303)
+    forwarded_proto = request.headers.get("x-forwarded-proto", "")
+    scheme = forwarded_proto.split(",", 1)[0].strip() or request.url.scheme
+    response.set_cookie(
+        SESSION_COOKIE,
+        SESSION_TOKEN,
+        max_age=SESSION_MAX_AGE,
+        httponly=True,
+        samesite="lax",
+        secure=scheme == "https",
+        path="/",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/v1/models")
 async def models() -> dict[str, Any]:
     return {
         "object": "list",
@@ -650,14 +833,14 @@ async def models() -> dict[str, Any]:
     }
 
 
-@app.get("/v1/trial/usage", dependencies=[Depends(require_key)])
+@app.get("/v1/trial/usage")
 async def trial_usage() -> dict[str, Any]:
     stats = ROTATOR.stats()
     stats["tasks"] = len(STORE.all())
     return stats
 
 
-@app.post("/v1/videos", dependencies=[Depends(require_key)])
+@app.post("/v1/videos")
 async def create_video(request: Request) -> JSONResponse:
     """OpenAI Sora-style video creation. JSON body or multipart form."""
     content_type = request.headers.get("content-type", "")
@@ -715,7 +898,7 @@ async def create_video(request: Request) -> JSONResponse:
     return JSONResponse(task_to_video_obj(task, base_url_of(request)), status_code=202)
 
 
-@app.get("/v1/videos/{video_id}", dependencies=[Depends(require_key)])
+@app.get("/v1/videos/{video_id}")
 async def get_video(video_id: str, request: Request) -> dict[str, Any]:
     task = STORE.get(video_id)
     if not task:
@@ -723,7 +906,7 @@ async def get_video(video_id: str, request: Request) -> dict[str, Any]:
     return task_to_video_obj(task, base_url_of(request))
 
 
-@app.get("/v1/videos/{video_id}/content", dependencies=[Depends(require_key)])
+@app.get("/v1/videos/{video_id}/content")
 async def get_video_content(video_id: str):
     task = STORE.get(video_id)
     if not task:
@@ -748,7 +931,7 @@ async def get_video_content(video_id: str):
     })
 
 
-@app.post("/v1/chat/completions", dependencies=[Depends(require_key)])
+@app.post("/v1/chat/completions")
 async def chat_completions(request: Request):
     """Compatibility shim: image in the last user message -> generated video URL."""
     try:
@@ -866,17 +1049,7 @@ async def chat_completions(request: Request):
     }
 
 
-# H3 Studio frontend — explicit index route mints the web session cookie;
-# everything else falls through to the static mount (registered last so
-# /v1/* routes always win).
-@app.get("/", include_in_schema=False)
-async def index_page():
-    resp = FileResponse(WEB_DIR / "index.html")
-    resp.set_cookie(SESSION_COOKIE, SESSION_TOKEN, httponly=True, samesite="lax",
-                    max_age=30 * 24 * 3600)
-    return resp
-
-
+# The protected static mount is registered last so /v1/* and /login always win.
 if WEB_DIR.is_dir():
     app.mount("/", StaticFiles(directory=WEB_DIR, html=True), name="h3-studio")
 
