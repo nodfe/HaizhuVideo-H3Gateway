@@ -39,8 +39,9 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, UploadFile
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.datastructures import UploadFile
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -104,6 +105,11 @@ if not GATEWAY_API_KEY and not GATEWAY_ALLOW_OPEN_ACCESS:
         "for intentional unauthenticated local development only, set "
         "GATEWAY_ALLOW_OPEN_ACCESS=true."
     )
+# Secure by default for HTTPS deployments. Set false only for plain-HTTP local
+# development; never derive this from an untrusted X-Forwarded-Proto header.
+GATEWAY_COOKIE_SECURE = os.environ.get(
+    "GATEWAY_COOKIE_SECURE", "true"
+).strip().lower() not in {"0", "false", "no", "off"}
 MAX_CONCURRENT = int(os.environ.get("GATEWAY_MAX_CONCURRENT", "4"))  # upstream hard cap is 5
 # Quota is keyed on the forged XFF IP (2 uses/day per IP) and identities are
 # minted freely, so "quota exhausted" just means "mint another identity".
@@ -803,15 +809,13 @@ async def login_submit(request: Request):
     if not GATEWAY_API_KEY or not secrets_equal(api_key.strip(), GATEWAY_API_KEY):
         return render_login(target, invalid=True, status_code=401)
     response = RedirectResponse(target, status_code=303)
-    forwarded_proto = request.headers.get("x-forwarded-proto", "")
-    scheme = forwarded_proto.split(",", 1)[0].strip() or request.url.scheme
     response.set_cookie(
         SESSION_COOKIE,
         SESSION_TOKEN,
         max_age=SESSION_MAX_AGE,
         httponly=True,
         samesite="lax",
-        secure=scheme == "https",
+        secure=GATEWAY_COOKIE_SECURE,
         path="/",
     )
     response.headers["Cache-Control"] = "no-store"

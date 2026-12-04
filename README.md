@@ -51,8 +51,9 @@ python gateway.py            # 默认 127.0.0.1:8787
 ```
 
 未设置 `GATEWAY_API_KEY` 时程序会拒绝启动。仅在明确需要无鉴权的本地开发时，可设置
-`GATEWAY_ALLOW_OPEN_ACCESS=true`；公网部署不要开启。平台（如 Altare）注入的环境变量
-优先于 `.env`，无需把密钥写入仓库。
+`GATEWAY_ALLOW_OPEN_ACCESS=true`；公网部署不要开启。登录 Cookie 默认带 `Secure`，
+本地普通 HTTP 调试可设置 `GATEWAY_COOKIE_SECURE=false`，HTTPS 部署请保持 `true`。
+平台（如 Altare）注入的环境变量优先于 `.env`，无需把密钥写入仓库。
 
 Altare 当前的 `uvicorn main:app --host 0.0.0.0 --port $PORT` 启动命令可直接使用；
 `main.py` 是指向 `gateway:app` 的 ASGI 兼容入口。
@@ -84,6 +85,7 @@ journalctl -u h3-gateway -f  # 看日志
 | `GATEWAY_HOST` / `GATEWAY_PORT` | `127.0.0.1` / `8787` | 监听地址 |
 | `GATEWAY_API_KEY` | 无（必填） | 保护整站与全部接口；支持 Bearer、`X-API-Key` 和浏览器登录 |
 | `GATEWAY_ALLOW_OPEN_ACCESS` | `false` | 仅本地开发可设 `true` 关闭鉴权，公网不要开启 |
+| `GATEWAY_COOKIE_SECURE` | `true` | 登录 Cookie 的 `Secure` 标记；仅本地 HTTP 调试可设 `false` |
 | `GATEWAY_MAX_CONCURRENT` | `4` | 上游并发上限 5，留 1 余量 |
 | `GATEWAY_SUBMIT_TIMEOUT` | `900` | 提交重试总时限（秒）；配额按伪造 IP 计且身份无限铸造，429 即换新身份直到成功，超时兜底 |
 | `PROXY_LIST` | 空 | 逗号分隔的 http/socks5 代理；设置后走真实代理 IP，不再伪造 XFF |
