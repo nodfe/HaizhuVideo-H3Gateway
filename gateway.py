@@ -32,7 +32,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -69,6 +69,13 @@ def _load_dotenv(path: Path) -> None:
 
 _load_dotenv(Path(__file__).with_name(".env"))
 
+# Vercel sets VERCEL=1 in every serverless runtime. The platform's filesystem
+# is read-only apart from /tmp (ephemeral, per warm instance), and detached
+# asyncio tasks freeze once the response is sent — so on Vercel durable state
+# lives in KV and polling is driven by read requests instead of a loop.
+ON_VERCEL = os.environ.get("VERCEL", "").strip() == "1"
+_RUNTIME_BASE = (Path(os.environ.get("TMPDIR", "/tmp")) / "h3") if ON_VERCEL else Path(__file__).parent
+
 UPSTREAM = "https://siftq.com"
 TRIAL_BASE = f"{UPSTREAM}/api/minimax-trial"
 # The plain /video-generation endpoint ignores `prompt` and always applies a
@@ -86,14 +93,17 @@ USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
-DB_PATH = Path(os.environ.get("GATEWAY_DB") or (Path(__file__).parent / "gateway.db"))
+DB_PATH = Path(os.environ.get("GATEWAY_DB") or (_RUNTIME_BASE / "gateway.db"))
 # Upstream reaps trial tasks after ~1-2 days ("Trial task was not found or has
 # expired"), so finished MP4s are cached locally at success time and /content
 # serves the cached copy first — a succeeded task's video can't evaporate.
-VIDEOS_DIR = Path(os.environ.get("GATEWAY_VIDEOS_DIR") or (Path(__file__).parent / "videos"))
+# On Vercel this is a best-effort /tmp cache; missing files fall back to
+# upstream, which keeps results for 1-2 days.
+VIDEOS_DIR = Path(os.environ.get("GATEWAY_VIDEOS_DIR") or (_RUNTIME_BASE / "videos"))
 # Input images are kept so a task killed upstream ("The video could not be
-# started" — the fleet flaps) can be resubmitted transparently.
-UPLOADS_DIR = Path(os.environ.get("GATEWAY_UPLOADS_DIR") or (Path(__file__).parent / "uploads"))
+# started" — the fleet flaps) can be resubmitted transparently. On Vercel the
+# durable copy lives in KV; this directory is a same-instance scratch space.
+UPLOADS_DIR = Path(os.environ.get("GATEWAY_UPLOADS_DIR") or (_RUNTIME_BASE / "uploads"))
 MAX_TASK_RESUBMITS = int(os.environ.get("GATEWAY_TASK_RESUBMITS", "8"))
 GATEWAY_API_KEY = os.environ.get("GATEWAY_API_KEY", "").strip()
 GATEWAY_ALLOW_OPEN_ACCESS = os.environ.get(
@@ -114,10 +124,29 @@ MAX_CONCURRENT = int(os.environ.get("GATEWAY_MAX_CONCURRENT", "4"))  # upstream 
 # Quota is keyed on the forged XFF IP (2 uses/day per IP) and identities are
 # minted freely, so "quota exhausted" just means "mint another identity".
 # Bound the retry loop by wall-clock time instead of a fixed attempt count.
-SUBMIT_TIMEOUT = float(os.environ.get("GATEWAY_SUBMIT_TIMEOUT", "900"))
+# On Vercel a single invocation cannot outlive the function timeout (60s on
+# Hobby); identity rotation normally succeeds on the first couple of attempts,
+# so the serverless default bounds the retry loop well inside that budget.
+SUBMIT_TIMEOUT = float(
+    os.environ.get("GATEWAY_SUBMIT_TIMEOUT", "45" if ON_VERCEL else "900")
+)
 POLL_INTERVAL = float(os.environ.get("GATEWAY_POLL_INTERVAL", "3"))
+# chat-completion wait_seconds is likewise clipped so a blocking wait cannot
+# exceed the function timeout; 0 means "no extra cap" (the local default).
+WAIT_CAP = float(os.environ.get("GATEWAY_WAIT_CAP", "50" if ON_VERCEL else "0"))
 IMAGE_MAX_BYTES = int(os.environ.get("GATEWAY_IMAGE_MAX_BYTES", str(20 * 1024 * 1024)))
 PROXY_LIST = [p.strip() for p in os.environ.get("PROXY_LIST", "").split(",") if p.strip()]
+
+# ---- Vercel KV (Upstash Redis REST) ---------------------------------------
+# The marketplace integration injects KV_REST_API_URL / KV_REST_API_TOKEN.
+# When present, task records and resubmit images persist in KV instead of the
+# ephemeral local SQLite/filesystem store.
+KV_REST_URL = os.environ.get("KV_REST_API_URL", "").rstrip("/")
+KV_REST_TOKEN = os.environ.get("KV_REST_API_TOKEN", "")
+KV_TASK_PREFIX = "h3:task:"
+KV_IMAGE_PREFIX = "h3:upload:"
+# Match the upstream's ~1-2 day task retention so the KV dataset self-cleans.
+KV_TTL_SECONDS = int(os.environ.get("GATEWAY_KV_TTL", str(2 * 24 * 3600)))
 
 RATIO_ALIASES = {
     "9:16": "9:16", "16:9": "16:9", "1:1": "1:1", "4:3": "4:3", "3:4": "3:4",
@@ -387,9 +416,14 @@ class Task:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
     attempts: int = 0  # upstream resubmit count
+    # earliest wall-clock at which a retryable upstream failure may trigger a
+    # resubmit; replaces the background loop's inline backoff sleep
+    resubmit_at: float = 0.0
 
 
-class Store:
+class SqliteStore:
+    """Local durable store (development and long-lived host deployments)."""
+
     def __init__(self, path: Path):
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -400,34 +434,163 @@ class Store:
                  duration INTEGER, prompt TEXT, upstream_task_id TEXT,
                  access_token TEXT, client_id TEXT, forged_ip TEXT,
                  video_url TEXT, error TEXT, created_at REAL, updated_at REAL,
-                 attempts INTEGER DEFAULT 0)"""
+                 attempts INTEGER DEFAULT 0, resubmit_at REAL DEFAULT 0)"""
         )
-        try:
-            self._db.execute("ALTER TABLE tasks ADD COLUMN attempts INTEGER DEFAULT 0")
-        except sqlite3.OperationalError:
-            pass  # column already exists
+        # Migrate databases created before the respective columns existed.
+        for column, ddl in (
+            ("attempts", "ALTER TABLE tasks ADD COLUMN attempts INTEGER DEFAULT 0"),
+            ("resubmit_at", "ALTER TABLE tasks ADD COLUMN resubmit_at REAL DEFAULT 0"),
+        ):
+            try:
+                self._db.execute(ddl)
+            except sqlite3.OperationalError:
+                pass  # column already exists
         self._db.commit()
 
-    def save(self, t: Task) -> None:
+    async def save(self, t: Task) -> None:
         self._db.execute(
-            """INSERT OR REPLACE INTO tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            """INSERT OR REPLACE INTO tasks VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (t.id, t.status, t.model, t.ratio, t.duration, t.prompt, t.upstream_task_id,
              t.access_token, t.client_id, t.forged_ip, t.video_url, t.error,
-             t.created_at, t.updated_at, t.attempts),
+             t.created_at, t.updated_at, t.attempts, t.resubmit_at),
         )
         self._db.commit()
 
-    def get(self, task_id: str) -> Task | None:
+    async def get(self, task_id: str) -> Task | None:
         row = self._db.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
-        if not row:
+        return _row_to_task(row)
+
+    async def all(self) -> list[Task]:
+        rows = self._db.execute("SELECT * FROM tasks ORDER BY created_at DESC").fetchall()
+        return [t for t in (_row_to_task(r) for r in rows) if t]
+
+    async def count(self) -> int:
+        return int(self._db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
+
+    async def delete(self, task_id: str) -> None:
+        self._db.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+        self._db.commit()
+
+    async def save_image(self, task_id: str, data: bytes) -> None:
+        UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
+        (UPLOADS_DIR / task_id).write_bytes(data)
+
+    async def load_image(self, task_id: str) -> bytes | None:
+        src = UPLOADS_DIR / task_id
+        return src.read_bytes() if src.exists() else None
+
+    async def drop_image(self, task_id: str) -> None:
+        (UPLOADS_DIR / task_id).unlink(missing_ok=True)
+
+
+def _row_to_task(row: tuple | None) -> Task | None:
+    """Pad rows written by older schemas so new columns default cleanly."""
+    if not row:
+        return None
+    if len(row) < len(Task.__dataclass_fields__):
+        padded = tuple(f.default for f in fields(Task)[len(row):])
+        row = row + padded
+    return Task(*row)
+
+
+class KVStore:
+    """Vercel KV / Upstash Redis store, driven over its HTTPS REST API.
+
+    One HTTP call per command keeps the client connection-free — frozen
+    serverless instances never strand a Redis socket. Task rows are JSON
+    blobs with a TTL matching upstream task retention; input images are
+    base64 blobs under a separate prefix.
+    """
+
+    def __init__(self, base_url: str, token: str, ttl: int):
+        self._base = base_url.rstrip("/")
+        self._token = token
+        self._ttl = ttl
+
+    async def _command(
+        self, method: str, path: str, body: str | None = None
+    ) -> Any:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20, connect=10)) as client:
+            resp = await client.request(
+                method,
+                f"{self._base}{path}",
+                headers={"Authorization": f"Bearer {self._token}"},
+                content=body,
+            )
+        if resp.status_code != 200:
+            raise UpstreamError(
+                resp.status_code, "kv_error", resp.text[:300]
+            )
+        try:
+            payload = resp.json()
+        except json.JSONDecodeError:
+            raise UpstreamError(502, "kv_error", f"non-JSON KV response: {resp.text[:200]}")
+        if payload.get("error"):
+            raise UpstreamError(502, "kv_error", str(payload["error"])[:300])
+        return payload.get("result")
+
+    @staticmethod
+    def _key(prefix: str, task_id: str) -> str:
+        return quote(f"{prefix}{task_id}", safe="")
+
+    async def save(self, t: Task) -> None:
+        await self._command(
+            "POST",
+            f"/set/{self._key(KV_TASK_PREFIX, t.id)}?EX={self._ttl}",
+            json.dumps(asdict(t)),
+        )
+
+    async def get(self, task_id: str) -> Task | None:
+        raw = await self._command("GET", f"/get/{self._key(KV_TASK_PREFIX, task_id)}")
+        if not raw:
             return None
-        return Task(*row)
+        return Task(**json.loads(raw))
 
-    def all(self) -> list[Task]:
-        return [Task(*r) for r in self._db.execute("SELECT * FROM tasks ORDER BY created_at DESC")]
+    async def all(self) -> list[Task]:
+        keys = await self._command("GET", f"/keys/{quote(KV_TASK_PREFIX + '*')}") or []
+        if not keys:
+            return []
+        rows = await asyncio.gather(*[
+            self._command("GET", f"/get/{quote(k, safe='')}") for k in keys
+        ])
+        tasks = [Task(**json.loads(r)) for r in rows if r]
+        tasks.sort(key=lambda t: t.created_at, reverse=True)
+        return tasks
+
+    async def count(self) -> int:
+        keys = await self._command("GET", f"/keys/{quote(KV_TASK_PREFIX + '*')}") or []
+        return len(keys)
+
+    async def delete(self, task_id: str) -> None:
+        await self._command("POST", f"/del/{self._key(KV_TASK_PREFIX, task_id)}")
+
+    async def save_image(self, task_id: str, data: bytes) -> None:
+        await self._command(
+            "POST",
+            f"/set/{self._key(KV_IMAGE_PREFIX, task_id)}?EX={self._ttl}",
+            base64.b64encode(data).decode("ascii"),
+        )
+
+    async def load_image(self, task_id: str) -> bytes | None:
+        raw = await self._command("GET", f"/get/{self._key(KV_IMAGE_PREFIX, task_id)}")
+        if not raw:
+            return None
+        try:
+            return base64.b64decode(raw)
+        except binascii.Error:
+            return None
+
+    async def drop_image(self, task_id: str) -> None:
+        await self._command("POST", f"/del/{self._key(KV_IMAGE_PREFIX, task_id)}")
 
 
-STORE = Store(DB_PATH)
+def _make_store() -> SqliteStore | KVStore:
+    if KV_REST_URL and KV_REST_TOKEN:
+        return KVStore(KV_REST_URL, KV_REST_TOKEN, KV_TTL_SECONDS)
+    return SqliteStore(DB_PATH)
+
+
+STORE = _make_store()
 
 
 # --------------------------------------------------------------------------
@@ -440,16 +603,17 @@ def video_cache_path(task_id: str) -> Path:
 
 async def cache_video(task: Task) -> None:
     """Persist the finished MP4 locally — upstream deletes trial tasks after
-    a day or two, so the canonical copy must live on disk."""
+    a day or two, so the canonical copy must live on disk. On Vercel the disk
+    is ephemeral /tmp; a cache miss simply falls back to upstream lazily."""
     if not task.upstream_task_id or video_cache_path(task.id).exists():
         return
     ident = Identity(client_id=task.client_id, visitor_id="", forged_ip=task.forged_ip or "")
     try:
         data, _ = await upstream_content(task.upstream_task_id, task.access_token or "", ident)
-    except UpstreamError:
+        VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
+        video_cache_path(task.id).write_bytes(data)
+    except (UpstreamError, OSError):
         return  # transient miss — /content will retry upstream lazily
-    VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
-    video_cache_path(task.id).write_bytes(data)
 
 
 _RETRYABLE_TASK_ERR = re.compile(
@@ -463,14 +627,30 @@ def _retryable_task_error(data: dict[str, Any]) -> bool:
     return bool(_RETRYABLE_TASK_ERR.search(msg))
 
 
+# Serializes the read-driven state machine per task within one instance, so a
+# browser poll and a local background loop can never resubmit the same task
+# twice concurrently. Cross-instance races only cost a spare identity, which
+# is free to mint, so no distributed lock is needed.
+_PUMP_LOCKS: dict[str, asyncio.Lock] = {}
+_TERMINAL_STATUSES = frozenset({"succeeded", "failed", "canceled"})
+
+
+def pump_lock(task_id: str) -> asyncio.Lock:
+    lock = _PUMP_LOCKS.get(task_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _PUMP_LOCKS[task_id] = lock
+    return lock
+
+
 async def _resubmit_task(task: Task) -> bool:
     """Upstream killed the task before/at generation — resubmit the cached
     input image under a fresh identity and keep polling the new task."""
-    src = UPLOADS_DIR / task.id
-    if not src.exists() or not task.upstream_task_id:
+    image_bytes = await STORE.load_image(task.id)
+    if not image_bytes or not task.upstream_task_id:
         return False
     try:
-        result = await upstream_submit(src.read_bytes(), "upload.jpg", task.ratio, task.duration, task.prompt)
+        result = await upstream_submit(image_bytes, "upload.jpg", task.ratio, task.duration, task.prompt)
     except Exception as exc:
         task.error = f"resubmit failed: {exc}"
         return False
@@ -480,45 +660,75 @@ async def _resubmit_task(task: Task) -> bool:
     task.access_token = td.get("access_token") or task.access_token
     task.client_id, task.forged_ip = ident.client_id, ident.forged_ip
     task.attempts += 1
+    # Upstream workers flap in minutes-long windows — schedule any further
+    # retry with growing backoff instead of burning attempts in one minute.
+    task.resubmit_at = time.time() + min(30 * task.attempts, 150) + random.uniform(0, 10)
     task.status, task.error = "queued", None
     task.updated_at = time.time()
-    STORE.save(task)
+    await STORE.save(task)
     print(f"[poll] {task.id}: upstream task died, resubmitted as {task.upstream_task_id} (#{task.attempts})",
           flush=True)
     return True
 
 
-async def poll_task(task: Task) -> None:
-    while True:
-        ident = Identity(client_id=task.client_id, visitor_id="", forged_ip=task.forged_ip or "")
-        await asyncio.sleep(POLL_INTERVAL + random.uniform(0, 1))
-        try:
-            data = await upstream_poll(task.upstream_task_id, task.access_token, ident)
-        except UpstreamError as exc:
-            task.status = "failed"
-            task.error = "upstream task expired" if exc.status == 404 else f"{exc.code}: {exc.message}"
-            task.updated_at = time.time()
-            STORE.save(task)
-            return
-        status = data.get("status", task.status)
+async def pump_task_once(task: Task) -> Task:
+    """Advance one task by a single upstream poll cycle and persist the result.
+
+    Serverless replacement for the background poller: every
+    GET /v1/videos/{id} drives the state machine (the bundled web UI polls
+    every three seconds). On long-lived hosts the same function is called
+    from poll_task's loop.
+    """
+    if task.status in _TERMINAL_STATUSES:
+        return task
+    if not task.upstream_task_id or not task.access_token:
+        return task
+    ident = Identity(client_id=task.client_id, visitor_id="", forged_ip=task.forged_ip or "")
+    try:
+        data = await upstream_poll(task.upstream_task_id, task.access_token, ident)
+    except UpstreamError as exc:
+        task.status = "failed"
+        task.error = "upstream task expired" if exc.status == 404 else f"{exc.code}: {exc.message}"
         task.updated_at = time.time()
-        if status == "failed" and _retryable_task_error(data) and task.attempts < MAX_TASK_RESUBMITS:
-            # upstream workers flap in minutes-long windows — back off before
-            # each resubmit instead of burning all attempts in the same minute
-            await asyncio.sleep(min(30 * (task.attempts + 1), 150) + random.uniform(0, 10))
-            if await _resubmit_task(task):
-                continue  # ride on with the fresh upstream task
-        if status in ("succeeded", "failed", "canceled"):
-            task.status = "succeeded" if status == "succeeded" else "failed"
-            if task.status == "succeeded":
-                await cache_video(task)
-            else:
-                task.error = json.dumps(data)[:500]
-            STORE.save(task)
-            (UPLOADS_DIR / task.id).unlink(missing_ok=True)  # terminal — drop the input copy
-            return
-        task.status = "queued" if status == "queued" else "running"
-        STORE.save(task)
+        await STORE.save(task)
+        return task
+    status = data.get("status", task.status)
+    task.updated_at = time.time()
+    if status == "failed" and _retryable_task_error(data) and task.attempts < MAX_TASK_RESUBMITS:
+        if time.time() < task.resubmit_at:
+            # Still inside the backoff window — surface the task as in-flight
+            # and let a later poll perform the resubmit.
+            task.status = "queued" if task.status == "queued" else "running"
+            await STORE.save(task)
+            return task
+        if await _resubmit_task(task):
+            return task  # ride on with the fresh upstream task
+    if status in _TERMINAL_STATUSES:
+        task.status = "succeeded" if status == "succeeded" else "failed"
+        if task.status == "succeeded":
+            await cache_video(task)
+        else:
+            task.error = json.dumps(data)[:500]
+        await STORE.save(task)
+        await STORE.drop_image(task.id)  # terminal — drop the input copy
+        _PUMP_LOCKS.pop(task.id, None)
+        return task
+    task.status = "queued" if status == "queued" else "running"
+    await STORE.save(task)
+    return task
+
+
+async def poll_task(task: Task) -> None:
+    """Background loop for long-lived hosts only; never spawned on Vercel."""
+    while True:
+        async with pump_lock(task.id):
+            await asyncio.sleep(POLL_INTERVAL + random.uniform(0, 1))
+            fresh = await STORE.get(task.id)
+            if fresh is not None:
+                task = fresh
+            await pump_task_once(task)
+            if task.status in _TERMINAL_STATUSES:
+                return
 
 
 # --------------------------------------------------------------------------
@@ -722,7 +932,12 @@ def base_url_of(request: Request) -> str:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    for t in STORE.all():
+    # On Vercel there is no persistent process: read requests pump the state
+    # machine via pump_task_once, so spawning background loops makes no sense.
+    if ON_VERCEL:
+        yield
+        return
+    for t in await STORE.all():
         if t.status in ("queued", "running") and t.upstream_task_id and t.access_token:
             asyncio.create_task(poll_task(t))
     yield
@@ -840,7 +1055,8 @@ async def models() -> dict[str, Any]:
 @app.get("/v1/trial/usage")
 async def trial_usage() -> dict[str, Any]:
     stats = ROTATOR.stats()
-    stats["tasks"] = len(STORE.all())
+    stats["tasks"] = await STORE.count()
+    stats["store"] = "kv" if isinstance(STORE, KVStore) else "sqlite"
     return stats
 
 
@@ -894,25 +1110,32 @@ async def create_video(request: Request) -> JSONResponse:
         client_id=ident.client_id,
         forged_ip=ident.forged_ip,
     )
-    STORE.save(task)
-    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-    (UPLOADS_DIR / task.id).write_bytes(image_bytes)  # enables transparent resubmit
-    asyncio.create_task(poll_task(task))
+    await STORE.save(task)
+    await STORE.save_image(task.id, image_bytes)  # enables transparent resubmit
+    if not ON_VERCEL:
+        # Serverless instances freeze after the response; there, polling is
+        # driven by GET /v1/videos/{id} instead.
+        asyncio.create_task(poll_task(task))
 
     return JSONResponse(task_to_video_obj(task, base_url_of(request)), status_code=202)
 
 
 @app.get("/v1/videos/{video_id}")
 async def get_video(video_id: str, request: Request) -> dict[str, Any]:
-    task = STORE.get(video_id)
+    task = await STORE.get(video_id)
     if not task:
         raise HTTPException(404, "video task not found")
+    if task.status not in _TERMINAL_STATUSES:
+        # Drive the upstream state machine on every read — this replaces the
+        # background poller on serverless hosts.
+        async with pump_lock(video_id):
+            task = await pump_task_once(task)
     return task_to_video_obj(task, base_url_of(request))
 
 
 @app.get("/v1/videos/{video_id}/content")
 async def get_video_content(video_id: str):
-    task = STORE.get(video_id)
+    task = await STORE.get(video_id)
     if not task:
         raise HTTPException(404, "video task not found")
     if task.status != "succeeded":
@@ -927,8 +1150,11 @@ async def get_video_content(video_id: str):
         if exc.status == 404:
             raise HTTPException(404, "upstream expired this video; please regenerate")
         raise HTTPException(502, f"upstream content fetch failed: {exc.code} {exc.message}")
-    VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
-    cached.write_bytes(data)  # stash for later — upstream will reap the task
+    try:
+        VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
+        cached.write_bytes(data)  # best-effort /tmp stash — upstream will reap the task
+    except OSError:
+        pass
     return StreamingResponse(iter([data]), media_type=media, headers={
         "Content-Disposition": f'attachment; filename="{video_id}.mp4"',
         "Content-Length": str(len(data)),
@@ -993,10 +1219,10 @@ async def chat_completions(request: Request):
         client_id=ident.client_id,
         forged_ip=ident.forged_ip,
     )
-    STORE.save(task)
-    UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-    (UPLOADS_DIR / task.id).write_bytes(image_bytes)
-    asyncio.create_task(poll_task(task))
+    await STORE.save(task)
+    await STORE.save_image(task.id, image_bytes)
+    if not ON_VERCEL:
+        asyncio.create_task(poll_task(task))
 
     base = base_url_of(request)
     content_url = f"{base}/v1/videos/{task.id}/content"
@@ -1010,9 +1236,14 @@ async def chat_completions(request: Request):
 
     if wait_seconds > 0:
         deadline = time.time() + wait_seconds
+        if WAIT_CAP:  # serverless: never outlive the function timeout
+            deadline = min(deadline, time.time() + WAIT_CAP)
         while time.time() < deadline:
             await asyncio.sleep(POLL_INTERVAL)
-            task = STORE.get(task.id) or task
+            async with pump_lock(task.id):
+                task = await STORE.get(task.id) or task
+                await pump_task_once(task)
+                task = await STORE.get(task.id) or task
             if task.status in ("succeeded", "failed"):
                 break
         if task.status == "succeeded":

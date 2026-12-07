@@ -53,10 +53,11 @@ python gateway.py            # 默认 127.0.0.1:8787
 未设置 `GATEWAY_API_KEY` 时程序会拒绝启动。仅在明确需要无鉴权的本地开发时，可设置
 `GATEWAY_ALLOW_OPEN_ACCESS=true`；公网部署不要开启。登录 Cookie 默认带 `Secure`，
 本地普通 HTTP 调试可设置 `GATEWAY_COOKIE_SECURE=false`，HTTPS 部署请保持 `true`。
-平台（如 Altare）注入的环境变量优先于 `.env`，无需把密钥写入仓库。
+平台（Altare / Vercel 等）注入的环境变量优先于 `.env`，无需把密钥写入仓库。
 
 Altare 当前的 `uvicorn main:app --host 0.0.0.0 --port $PORT` 启动命令可直接使用；
-`main.py` 是指向 `gateway:app` 的 ASGI 兼容入口。
+`main.py` 是指向 `gateway:app` 的 ASGI 兼容入口。Vercel 部署见下文
+[「Vercel 部署（serverless）」](#vercel-部署serverless)。
 
 ### Linux 部署
 
@@ -87,13 +88,56 @@ journalctl -u h3-gateway -f  # 看日志
 | `GATEWAY_ALLOW_OPEN_ACCESS` | `false` | 仅本地开发可设 `true` 关闭鉴权，公网不要开启 |
 | `GATEWAY_COOKIE_SECURE` | `true` | 登录 Cookie 的 `Secure` 标记；仅本地 HTTP 调试可设 `false` |
 | `GATEWAY_MAX_CONCURRENT` | `4` | 上游并发上限 5，留 1 余量 |
-| `GATEWAY_SUBMIT_TIMEOUT` | `900` | 提交重试总时限（秒）；配额按伪造 IP 计且身份无限铸造，429 即换新身份直到成功，超时兜底 |
+| `GATEWAY_SUBMIT_TIMEOUT` | `900`（Vercel 上 `45`） | 提交重试总时限（秒）；配额按伪造 IP 计且身份无限铸造，429 即换新身份直到成功，超时兜底 |
+| `GATEWAY_WAIT_CAP` | `0`（Vercel 上 `50`） | chat 接口阻塞等待的额外上限（秒），防止单次函数调用超时；`0` 表示不另加上限 |
 | `PROXY_LIST` | 空 | 逗号分隔的 http/socks5 代理；设置后走真实代理 IP，不再伪造 XFF |
-| `GATEWAY_DB` | `./gateway.db` | SQLite 任务库 |
-| `GATEWAY_VIDEOS_DIR` | `./videos` | 成片本地缓存目录；出片即落盘（上游约 1-2 天回收任务），`/content` 优先发本地 |
-| `GATEWAY_UPLOADS_DIR` | `./uploads` | 输入图暂存；上游执行失败时自动换新身份重投（`GATEWAY_TASK_RESUBMITS` 次，默认 8，间隔递增） |
+| `GATEWAY_DB` | `./gateway.db` | SQLite 任务库（仅本地/SQLite 模式；配置 KV 后忽略） |
+| `GATEWAY_VIDEOS_DIR` | `./videos` | 成片本地缓存目录；出片即落盘（上游约 1-2 天回收任务），`/content` 优先发本地；Vercel 上为 `/tmp` 易失缓存，缺失时自动回源上游 |
+| `GATEWAY_UPLOADS_DIR` | `./uploads` | 输入图暂存；上游执行失败时自动换新身份重投（`GATEWAY_TASK_RESUBMITS` 次，默认 8，间隔递增）；Vercel 上持久副本存 KV |
 | `GATEWAY_SHOWCASE_ID` | `case-mtqzygu8` | showcase 通道的引用素材 id（`prompt` 会覆盖其编排） |
 | `GATEWAY_DEFAULT_PROMPT` | 中性自然动作 | 调用方不传 `prompt` 时的兜底文案 |
+| `KV_REST_API_URL` / `KV_REST_API_TOKEN` | 空 | Vercel KV（Upstash Redis REST）凭据；存在即启用 KV 存储，留空走本地 SQLite |
+| `GATEWAY_KV_TTL` | `172800`（2 天） | KV 任务记录与输入图的存活秒数，对齐上游回收周期 |
+
+## Vercel 部署（serverless）
+
+代码已内置 serverless 适配：`api/index.py` 是 Vercel 函数入口，`vercel.json` 把全部
+路由 rewrite 到该函数（静态页面仍由 FastAPI 鉴权中间件守门，登录机制不变）。与长驻
+进程版本的行为差异：
+
+- **状态外置到 Vercel KV**：任务记录和输入图存 Upstash Redis（2 天 TTL 自动清理），
+  冷启动和多实例之间共享；成片仍缓存在实例 `/tmp`，丢失时凭任务里的凭据自动回源上游。
+- **读时轮询替代后台 poller**：serverless 实例在响应返回后冻结， detached 任务无法
+  存活；`GET /v1/videos/{id}` 每次被调用都会驱动一次上游状态机（内置前端正好 3s 轮询），
+  失败重投的退避调度由任务字段 `resubmit_at` 持久化。
+- **函数时限**：Hobby 计划单次调用上限 60s，`GATEWAY_SUBMIT_TIMEOUT`/`GATEWAY_WAIT_CAP`
+  在 `VERCEL=1` 时自动收窄到 45s/50s。
+- **请求体限制**：Vercel serverless 请求/响应载荷约 4.5MB，超过的大图上传和大 MP4
+  下载会被平台拦截（20MB 的 `GATEWAY_IMAGE_MAX_BYTES` 在平台层之前生效不了）。
+- `/v1/trial/usage` 的轮换器统计是单实例内存值，多实例下只反映当前实例。
+
+### 步骤
+
+1. 推送本仓库到 GitHub，在 vercel.com 新建 Project 并连接该仓库（框架预设选 Other，
+   构建命令留空，Vercel 识别 `api/index.py` + `requirements.txt` 后自动使用 Python runtime）。
+2. Project → Storage → 新建 **Vercel KV**（Upstash，免费额度足够）并关联到本 Project，
+   `KV_REST_API_URL` / `KV_REST_API_TOKEN` 会自动注入 Production / Preview 环境。
+3. Project → Settings → Environment Variables 手动添加：
+   - `GATEWAY_API_KEY` = 足够长的随机密钥（可用 `openssl rand -hex 32` 生成），三个环境都加；
+   - 保持默认 `GATEWAY_COOKIE_SECURE=true`（Vercel 全站 HTTPS）；
+   - 其余变量均有 serverless 默认值，无需配置。
+4. 触发部署（push 即自动部署），验证：
+
+   ```bash
+   curl -i https://<your-project>.vercel.app/health            # 200 {"status":"ok"}
+   curl -i https://<your-project>.vercel.app/v1/models         # 401（未带 key）
+   curl -H "Authorization: Bearer $GATEWAY_API_KEY" \
+     https://<your-project>.vercel.app/v1/trial/usage          # "store":"kv"
+   ```
+
+   浏览器打开根路径应跳转 `/login`，输入 API Key 后进入 H3 片场。
+5. 本地预览 Vercel 行为：`npx vercel login` 后 `npx vercel pull` 拉取环境变量，
+   `npx vercel dev` 即可在本机按函数方式运行（会自动带上 `VERCEL=1` 与 KV 凭据）。
 
 ## 用法
 
