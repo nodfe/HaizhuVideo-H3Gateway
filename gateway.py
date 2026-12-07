@@ -138,11 +138,17 @@ IMAGE_MAX_BYTES = int(os.environ.get("GATEWAY_IMAGE_MAX_BYTES", str(20 * 1024 * 
 PROXY_LIST = [p.strip() for p in os.environ.get("PROXY_LIST", "").split(",") if p.strip()]
 
 # ---- Vercel KV (Upstash Redis REST) ---------------------------------------
-# The marketplace integration injects KV_REST_API_URL / KV_REST_API_TOKEN.
-# When present, task records and resubmit images persist in KV instead of the
-# ephemeral local SQLite/filesystem store.
-KV_REST_URL = os.environ.get("KV_REST_API_URL", "").rstrip("/")
-KV_REST_TOKEN = os.environ.get("KV_REST_API_TOKEN", "")
+# Two integrations expose the same Upstash REST API: the first-party Vercel
+# KV integration injects KV_REST_API_*, the Upstash marketplace integration
+# injects UPSTASH_REDIS_REST_*. Accept either pair.
+KV_REST_URL = (
+    os.environ.get("KV_REST_API_URL")
+    or os.environ.get("UPSTASH_REDIS_REST_URL", "")
+).rstrip("/")
+KV_REST_TOKEN = (
+    os.environ.get("KV_REST_API_TOKEN")
+    or os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+)
 KV_TASK_PREFIX = "h3:task:"
 KV_IMAGE_PREFIX = "h3:upload:"
 # Match the upstream's ~1-2 day task retention so the KV dataset self-cleans.
